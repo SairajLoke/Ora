@@ -133,4 +133,5 @@ nvidia-smi                     # GPU memory back to ~0
 | `Disk quota exceeded` | `quota -s`; delete `.cache/abc-scenes/*.img/*.txt/*.tmp` (keep the `.so` and meta) and old `.mjb` files; `uv cache prune` |
 | `requires N K/V tokens, capacity is 16384` | The server isn't on `--context 65536`; restart step 2 |
 | Can't see the tmux session | `tmux -S /tmp/tmux-1003/default attach -t ora-trt` |
+| GPU still ~22 GB after step 7 | The TRT server outlived its tmux: `nvidia-smi --query-compute-apps=pid,process_name --format=csv`, then `kill <pid>` |
 | Suite errors "station taken over" | A browser tab opened `:8780`; close it and rerun step 4A |
