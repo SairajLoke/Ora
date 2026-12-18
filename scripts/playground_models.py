@@ -17,13 +17,15 @@ from pathlib import Path
 
 from huggingface_hub import snapshot_download
 
+# The original release pins (0404873..., b3d1b23..., ...) were removed when the Hub history was squashed on
+# 2026-12-15/16 ("the start of the end"); these are the Hub `main` commits as of 2026-12-18.
 RELEASE = {
-    "policy": ("Amazon-FAR/Ora-BF16", "0404873d4c50c5784e58eefa00f7404ef1327ede"),
-    "policy-fp8": ("Amazon-FAR/Ora-FP8", "b3d1b2342126510d9a3092fcfd36ddba076657a0"),
-    "policy-nvfp4": ("Amazon-FAR/Ora-NVFP4", "2b2e3f359d4da1245b486caa65a4469ea95b987a"),
-    "dflash2": ("Amazon-FAR/Ora-DFlash2-BF16", "c6093237dc28a9eba33b3731d270683caa3272bf"),
-    "dflash2-fp8": ("Amazon-FAR/Ora-DFlash2-FP8", "71eee99d708c03499b4411cee4b014279a484f5e"),
-    "dflash2-nvfp4": ("Amazon-FAR/Ora-DFlash2-NVFP4", "b7c1272e7ac5a827d26fe4ad2cdf52bdefe8b095"),
+    "policy": ("Amazon-FAR/Ora-BF16", "88b958391af7f29bcbbd166727d104d45391b713"),
+    "policy-fp8": ("Amazon-FAR/Ora-FP8", "cc37182a6e944782cbc5cf7ae8285c9306c48510"),
+    "policy-nvfp4": ("Amazon-FAR/Ora-NVFP4", "286a55dbcae7775a80776ef08ce7a84081395edd"),
+    "dflash2": ("Amazon-FAR/Ora-DFlash2-BF16", "edc254f2a90b2c44d5eaeb570988ac6c915742d4"),
+    "dflash2-fp8": ("Amazon-FAR/Ora-DFlash2-FP8", "4e2430f0e1cb7e2cde70dada7a749023e69d41f2"),
+    "dflash2-nvfp4": ("Amazon-FAR/Ora-DFlash2-NVFP4", "a62efd211a0775dde9ebd1b9afea0833fe42c506"),
 }
 LEGACY_TEMPLATE = "one_model/models/qwen3_5/chat_templates/qwen3_5.jinja"
 POLICY_FILES = (
