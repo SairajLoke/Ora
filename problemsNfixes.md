@@ -96,6 +96,20 @@ This is a log of the problems we hit while setting up Ora's ABC simulation with 
 
 ---
 
+## Addverb arms (branch `dev-real`)
+
+### 12. Addverb binding won't import on Ubuntu 26.04: `libkdl_parser.so.1d: cannot open shared object file`
+- **Symptom:** in `/home/interns/AddverbJEN6`, `pixi run check-binding` fails with an `ImportError`. (`pixi run doctor` passes because it never imports the binding.)
+- **Cause:** the binding (`pybind/*.so`, cp310) was built on Ubuntu 22.04. It needs `liborocos-kdl.so.1.5` (already installed on this machine) and `libkdl_parser.so.1d` (missing). kdl_parser in turn needs tinyxml, `libtinyxml2.so.9`, `liburdfdom_model.so.3.0`, `librosconsole.so.3d` and `liburdf.so.1d`. Ubuntu 26.04's apt doesn't have those versions. `setup_station.sh` only runs on 22.04 (`--force-os` skips the check, but apt still fails and it needs sudo), and conda/robostack libraries have different sonames.
+- **Fix (no sudo, AddverbJEN6 untouched):** we downloaded the 22.04 (jammy) `.deb`s from `archive.ubuntu.com`, unpacked them with `dpkg-deb -x`, and copied only the `.so` files into **`/home/interns/Documents/addverb-libs`** (68 files, 43 MB). Packages: libkdl-parser1d, libtinyxml2.6.2v5, libtinyxml2-9, liburdfdom-model3.0, liburdf1d, librosconsole3d, libboost-{filesystem,regex,chrono,thread,program-options}1.74.0, libclass-loader1d, libconsole-bridge1.0, liblog4cxx12, librosconsole-bridge0d, libroscpp4d, libroslib0d, librostime1d, libpocofoundation80, libapr1, libaprutil1, libcpp-common0d, libicu70, libroscpp-serialization0d, librospack0d, libxmlrpcpp3d, libb64-0d, libpcre3. Point the loader at the folder whenever the Addverb code runs:
+  ```bash
+  cd /home/interns/AddverbJEN6
+  LD_LIBRARY_PATH=/home/interns/Documents/addverb-libs pixi run check-binding
+  ```
+- **Check:** prints `binding ok`, also with `LD_BIND_NOW=1` (every symbol resolves at load time). Not yet tried with the arms connected.
+
+---
+
 ## Working recipe (verified 2026-12-18: `put_plastic_bottles_in_bin` seed 0, success 6/6 bottles, twice)
 ```bash
 cd Ora
