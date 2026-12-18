@@ -57,40 +57,82 @@ This is a log of the problems we hit while setting up Ora's ABC simulation with 
 - **Fix (commit `889738c`):** setup now uses the same default: `CUDA_HOME=${CUDA_HOME:-envs/trtllm/.venv/lib/python3.12/site-packages/nvidia/cu13}`.
 - **Check:** `tensorrt_llm 1.3.0rc25 | torch 2.12.0+cu130 | NVIDIA GeForce RTX 4090 (8, 9)`. **No CUDA toolkit install is needed for the TRT path.**
 
+### 6. First trial crashes: `OSError: [Errno 122] Disk quota exceeded`
+- **Symptom:** the suite failed writing `errors.jsonl` and `seed-000.json` after about 200 chunks, while `df` showed 777 GB free.
+- **Cause:** the `interns` account has a **per-user quota** (50 GB soft, 55 GB hard; check with `quota -s`), shared with everything else in the home directory. The station's scene cache grew to **8.4 GB in one trial**, because after each reset it compiles the next seed and every Robot-panel variant in the background (`ABC_PREFETCH`, on by default, about 270–500 MB per scene).
+- **Fix:**
+  ```bash
+  scripts/playground.sh --stop --prefix abc
+  find .cache/abc-scenes -maxdepth 1 -type f \( -name "*.img" -o -name "*.txt" -o -name "*.tmp" \) -delete   # keep libmjshare-*.so, meta/
+  UV_CACHE_DIR=$PWD/.cache/uv uv cache prune          # partial downloads, 1.9 GB here
+  export ABC_PREFETCH=0 ABC_MJB_MAX_GB=3               # before restarting the station
+  ```
+  This went from 56.3 GB to 46.1 GB, and the disk stays flat during trials afterwards. Most of `.cache/uv` is hard links shared with the venvs, so deleting it saves little.
+
+### 7. Trial dies at about chunk 200: `text graph requires 16895 K/V tokens, capacity is 16384`
+- **Cause:** with a 16k context the attention cache filled up. The suite gets this back as a `backend_error`, not as `token_limit`, so it **retries the trial up to 3 times**, and every retry fails the same way (decoding is deterministic).
+- **Why context grows:** each turn appends one observation (about 980 tokens: 3 images + state). On action turns it is evicted after decoding (the 24 linear-attention layers keep a fixed-size summary). On reasoning turns the observation and the text **stay** (about 1k tokens each). So context ≈ number of reasoning turns × 1k, and the model decides when to reason.
+- **Fix:** serve with **`--context 65536`**. Only 8 of the 32 layers keep K/V: 8 × 2 × 4 heads × 256 × 2 B = **32 KiB per token**, so 64k adds about 1.5 GB over 16k. The GPU totals **22.7 GB of 24.5** with the sim. That allows about 65 reasoning turns; the bottle task used 15–16 (peak 14.9k). The authors' 131k (+3.5 GB) would not leave room for the sim.
+
 ---
 
 ## Known pitfalls, handled up front (from reading the code before running)
 
-### 6. "BF16/FP8 need Hopper or Blackwell" (docs) vs our Ada 4090
+### 8. "BF16/FP8 need Hopper or Blackwell" (docs) vs our Ada 4090
 - Only `--precision mixed` (NVFP4) is hard-blocked to Blackwell (`scripts/playground.sh:215`, `serve_trt.sh`).
 - **TRT on sm_89 runs BF16 only:** `--decoder-weights fp8` is refused below SM90 (`scripts/serve_qwen35_trt_streaming.py:280`). Hopper-only kernels (PDL, single-row GEMM) switch off by themselves, and `pdl.py` sizes tiles to the 99 KB shared memory per block.
 - FP8 on a 4090 is only possible through **SGLang** (`--quantization fp8`). There, set `OMNI_ATTENTION_BACKEND=triton`, because the default FA3 attention is SM90-only. SGLang also needs an `nvcc`.
 
-### 7. BF16 barely fits in 24 GB
-- The weights are 18.9 GB. The authors' 4090 measurement: parallel weight loading ran out of memory, and with `TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL=1` loading peaked at 19.86 GiB and settled at 17.87 GiB. Camera observations and CUDA graphs need more on top.
-- **`playground.sh` does not pass that variable to the TRT server.** The tmux command builds its env explicitly (`scripts/playground.sh:270`). → Start the server ourselves with `serve_trt.sh`, which `exec`s in our shell, then point the station at it:
-  ```bash
-  TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL=1 scripts/export/serve_trt.sh --gpu 0 --preset abc-sim --precision bf16 --drafter none --context 16384
-  ```
-- Run without the drafter (`--drafter none`) and with a smaller context. A TRT engine fixes the camera shapes at launch, so the preset must match the station (`abc-sim` = 3×450×600).
+### 9. BF16 barely fits in 24 GB
+- The weights are 18.9 GB. The authors measured parallel weight loading running out of memory on a 4090. We use `TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL=1`: about 19.8 GB after loading, 22.7 GB with a 64k context and the sim.
+- **`playground.sh` does not pass that variable to the TRT server** (its tmux command builds the env explicitly, `scripts/playground.sh:270`). → Start the server with `serve_trt.sh` (it `exec`s in our shell) and point the station at it with `--model`.
+- `--drafter none` saves memory. A TRT engine fixes the camera shapes at launch, so the preset must match the station (`abc-sim` = 3×450×600).
 
-### 8. Context length vs task length
-- Action turns evict their attention history, and only reasoning text builds up, so 16k context is workable for short tasks.
-- In `ora/playground/suites/abc_crank.json`, 25 tasks get 768 chunks (about 2 min). Four long ones get 2304 chunks (about 6.4 min) and can exceed even 65k: `sort_nuts_and_bolts`, `sort_lego_blocks`, `multi_drawer_search`, `set_up_chess_pieces_on_board`. Expect `token_limit` on these at small contexts.
+### 10. Long tasks need more context
+- In `ora/playground/suites/abc_crank.json`, 25 tasks get 768 chunks (128 s of sim time). Four get 2304 chunks: `sort_nuts_and_bolts`, `sort_lego_blocks`, `multi_drawer_search`, `set_up_chess_pieces_on_board`. More reasoning turns mean more context (see 7), so expect `token_limit` on these.
 
-### 9. The scene cache would use about half the RAM
-- Compiled MuJoCo scenes (about 105 MB each) are cached so task switches are fast. The default location is `/dev/shm/abc-mjb`, which is RAM-backed, with a 450 GB cap clamped to 90% of the filesystem (about 27 GB here). Prewarm is on by default and compiles about 500 GB of scenes for 8×H200 nodes.
-- **Fix:** keep the cache on disk and skip prewarm:
-  ```bash
-  export ABC_MJB_CACHE=$PWD/.cache/abc-scenes ABC_MJB_MAX_GB=60
-  scripts/playground.sh ... --no-prewarm
-  ```
+### 11. The scene cache defaults to RAM
+- The default is `/dev/shm/abc-mjb` (RAM-backed, 30 GB here), with a 450 GB cap clamped to 90% of the filesystem. Prewarm is on by default and compiles about 500 GB of scenes for 8×H200 nodes. → Keep the cache on disk (`ABC_MJB_CACHE=$PWD/.cache/abc-scenes`), use `--no-prewarm`, and see 6 for the cap and prefetch settings.
 
 ---
 
-## Reference: environment for every session
+## Working recipe (verified 2026-12-18: `put_plastic_bottles_in_bin` seed 0, success 6/6 bottles, twice)
 ```bash
 cd Ora
 export UV_CACHE_DIR=$PWD/.cache/uv TMPDIR=/tmp OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-       ABC_MJB_CACHE=$PWD/.cache/abc-scenes ABC_MJB_MAX_GB=60
+       ABC_MJB_CACHE=$PWD/.cache/abc-scenes ABC_MJB_MAX_GB=3 ABC_PREFETCH=0
+
+# once
+pixi global install ffmpeg
+scripts/playground_setup.sh --trt --precision bf16 --skip-drafter        # see 4 if the TRT download crawls
+
+# 1. model server (own tmux; ready at "STARTUP_WARMUP turns="; curl 127.0.0.1:18371/health -> ok)
+tmux new -d -s ora-trt "cd $PWD && TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL=1 scripts/export/serve_trt.sh \
+  --gpu 0 --preset abc-sim --precision bf16 --drafter none --context 65536 2>&1 | tee -a logs/ora-trt.log"
+
+# 2. one headless sim station + web, using that server
+scripts/playground.sh --prefix abc --model ws://127.0.0.1:18371 --stations 1 --station-gpus 0 --max-clients 1 \
+  --no-view --no-prewarm --station-port 8800 --port 8780
+
+# 3. a trial (add --record DIR for a full MCAP)
+PYTHONPATH="$PWD:$PWD/ora/external/abc-rigor" envs/abc-sim/.venv/bin/python -m ora.playground.suite \
+  outputs/abc/bf16-trt --model 18371 --stations 8800 --tasks '^put_plastic_bottles_in_bin$' --seeds 0
+
+# stop
+scripts/playground.sh --stop --prefix abc; tmux kill-session -t ora-trt
 ```
+Measured: about 250 ms per action turn (p50 247 ms), about 1.6 s per reasoning turn, about 4 min per 768-chunk trial (lockstep), and the GPU at 100% load (about 386 W, 75 °C, loud fan but normal). Recording adds no GPU load: it reuses the model's frames, and H.264 encoding runs on the CPU at nice 10.
+
+## Recording and analysing an episode
+```bash
+# --record on the suite writes <task>/seed-XXX.mcap (+ .mjb scene, .simstate.npz); open the .mcap in Foxglove
+E=outputs/recordings/<task>/seed-000_export
+envs/abc-sim/.venv/bin/python ora/playground/tools/recording_export.py outputs/recordings/<task>/seed-000.mcap $E
+envs/abc-sim/.venv/bin/python scripts/analysis/recording_timeline.py $E --draw-boxes
+envs/abc-sim/.venv/bin/python scripts/analysis/reasoning_overlay.py $E          # --speed 2 for 2x playback
+```
+- `reasoning_overlay.mp4`: the 3 cameras plus a chat panel of the reasoning (the current turn highlighted), a THINK/ACT tag, context kept, task progress, and the groundings drawn on the cameras, at robot time.
+- `timeline.csv`: one row per turn (frame, video/sim/wall time, think-or-act, context kept and change, processed, evicted, action temperature, turn time, progress, text). `reasoning.md`: every reasoning turn with its context before → after. `boxes/`: each reasoning turn's groundings on all 3 cameras. `*_realtime.mp4` + `.srt`: per-camera video with the reasoning as subtitles.
+- Alignment: video frame *i* = capture *i*+1, and turns map to captures through `observation_seq`. One frame per chunk = 5 control steps (1/6 s of sim time). Groundings are `bbox_2d` / `point_2d` in 0–1000 normalized coordinates of the named camera (`base_0_rgb` = head).
+- Finding from the bottle run: all 6 bottles were in the bin by **31 s of sim time**, and the model said so ("All six bottles are in the bin…"), but it never sent "task complete". The trial therefore ran to the 128 s budget.
+- Saved example (committed): `experiments/bf16-4090/put_plastic_bottles_in_bin_s0/`, with the overlay video, reasoning, timeline, groundings, result and the raw `.mcap` (force-added; `*.mcap` stays gitignored, so ask before committing more).
