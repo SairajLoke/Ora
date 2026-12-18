@@ -139,6 +139,9 @@ trtllm() {  # the venv's own OpenMPI (the openmpi wheel, in .venv/lib) serves te
   enable_loopback
   export OMPI_MCA_ess_singleton_isolated=1 OMPI_MCA_oob_tcp_if_include=lo OMPI_MCA_btl_tcp_if_include=lo
   export OMPI_MCA_btl=self,vader OMPI_MCA_pml=ob1 UCX_TLS=self,sm PMIX_MCA_ptl_tcp_if_include=lo
+  # Importing tensorrt_llm asserts a CUDA home. Without a node toolkit (no nvcc, no /usr/local/cuda), use the venv's
+  # CUDA 13 wheels, as scripts/playground.sh and scripts/export/serve_trt.sh do at launch.
+  CUDA_HOME=${CUDA_HOME:-$OM/envs/trtllm/.venv/lib/python3.12/site-packages/nvidia/cu13} \
   LD_LIBRARY_PATH=$OM/envs/trtllm/.venv/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} uv_env envs/trtllm \
     "import tensorrt_llm; print('tensorrt_llm', tensorrt_llm.__version__)"
 }
