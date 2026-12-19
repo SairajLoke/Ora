@@ -4,7 +4,7 @@
        masses and inertias as written there. No meshes: FK / IK do not need them. Rotations: the URDF rpy as quats.
        Changed on purpose:
        - joint1 range: X5.urdf's +-10 rad is a placeholder; YAM's range (-2.61799 3.05433) until measured.
-       - grasp_site: at X5's grasp_link (0.135 m along link6 x), with the axes of Ora's own grasp_site (omni_yam
+       - grasp_site: 0.15 m along link6 x (X5's grasp_link says 0.135; moved out to 0.15 on the real gripper), with the axes of Ora's own grasp_site (omni_yam
          yam.xml: quat 0 0 0 1 on YAM link_6). YAM link_6 z = X5 link6 x (approach), YAM link_6 x = X5 link6 y (jaw
          travel), so the site quat here is that frame turned 180 deg about the approach axis. -->
   <compiler angle="radian"/>
@@ -29,7 +29,7 @@
                 <body name="link6" pos="0.02845 0 0.0825" quat="3.6732051e-06 1 0 0">
                   <inertial pos="0.05435277 0 0" mass="0.581" fullinertia="0.00029 0.00028 0.00045 0 0 -0.00001"/>
                   <joint name="joint6" axis="1 0 0" range="-1.57 1.57"/>
-                  <site name="grasp_site" pos="0.135 0 0" quat="-0.5 0.5 -0.5 0.5" size="0.005"/>
+                  <site name="grasp_site" pos="0.15 0 0" quat="-0.5 0.5 -0.5 0.5" size="0.005"/>
                 </body>
               </body>
             </body>
