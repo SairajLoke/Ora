@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import re
 import time
 import traceback
 from pathlib import Path
@@ -47,7 +48,9 @@ MOTOR_OPEN, GAP_OPEN_CM, ORA_GAP_CM, SAFE_OPEN = -1.0824, 8.2, 9.6, -1.0
 
 # safety limits (world frame with the true base height)
 SNAP_RAD = 0.03                               # measured joints this far past a limit are snapped onto it
-MAX_STEP_RAD = 0.1                            # largest arm-joint change between consecutive 30 Hz targets
+MAX_STEP_RAD = 0.35                           # largest arm-joint change between consecutive 30 Hz targets: catches IK
+                                              # flips; smaller replanning jumps are smoothed by Addverb's guard (its
+                                              # jump_reject for readings is also 0.35). Was 0.1: refused Ora's own replans
 RAMP_RAD_S = 0.5                              # from rest: joint speed of the ramp onto Ora's first row (Addverb homing's)
 AT_START_RAD = 0.05                           # driven arm joints within this of Ora's home: engage is done
 REPLY_ROWS = 300                             # every reply this long (10 s), filled with its last target: Addverb's
@@ -55,11 +58,12 @@ REPLY_ROWS = 300                             # every reply this long (10 s), fil
 
 
 def fixed_length(rows):
-    """Fill a reply up to REPLY_ROWS by repeating its last target (= hold), as Addverb's own policies' fixed chunks."""
-    if len(rows) > REPLY_ROWS:
-        raise SafetyError(f"reply would need {len(rows)} rows (> {REPLY_ROWS}, {REPLY_ROWS / FPS:.0f} s): holding")
+    """Fill a reply up to REPLY_ROWS by repeating its last target (= hold), as Addverb's own policies' fixed chunks
+    (a longer one, after a very slow turn, is cut to REPLY_ROWS)."""
+    rows = rows[:REPLY_ROWS]
     return np.vstack([rows, np.repeat(rows[-1:], REPLY_ROWS - len(rows), 0)]).astype(np.float32)
-GRASP_FLOOR = TABLE_Z + 0.015
+GRASP_FLOOR = TABLE_Z + 0.005                 # 0.5 cm: flat objects (a knife handle) need the pads ~0.5-1 cm up
+CLAMP_MARGIN = 0.004                          # rows Ora asks below the floor are held this far above it (IK tol 2 mm)
 WRIST_FLOOR = TABLE_Z + 0.04
 BOX = ((0.15, 1.00), (-0.60, 0.60), (GRASP_FLOOR, 1.40))     # grasp point x, y, z
 MIN_GRASP_SEP, MIN_WRIST_SEP = 0.10, 0.12
@@ -107,16 +111,10 @@ class X5:
                 [self.data.xpos[b].copy() for b in self.wrist])
 
     def snap(self, q14):
-        """Measured joints onto the limits when within SNAP_RAD (encoder offset at the stops), else refuse."""
+        """Measured joints clipped onto the X5 limits (the IK needs them in range; encoder offset at the stops)."""
         q = np.asarray(q14, np.float64).copy()
         for a in range(2):
-            j = q[7 * a:7 * a + 6]
-            over = np.maximum(self.lo - j, j - self.hi)
-            if (over > SNAP_RAD).any():
-                k = int(np.argmax(over))
-                raise SafetyError(f"arm {a} joint{k + 1} reads {j[k]:.3f}, {over[k]:.3f} rad outside "
-                                  f"[{self.lo[k]:.3f}, {self.hi[k]:.3f}]")
-            q[7 * a:7 * a + 6] = np.clip(j, self.lo, self.hi)
+            q[7 * a:7 * a + 6] = np.clip(q[7 * a:7 * a + 6], self.lo, self.hi)
         return q
 
     def state20(self, q14):
@@ -214,7 +212,6 @@ class Adapter:
         self.shape = tuple(int(v) for v in args.camera_shape.split("x"))
         self.home = np.asarray(HOME_Q, np.float64).copy()
         self.home[[6, 13]] = SAFE_OPEN               # Ora home with the grippers open (Addverb units)
-        self.x5.check(self.home[None], self.home)
         self.client = None
         self.reset_state()
 
@@ -225,7 +222,7 @@ class Adapter:
         out = ORA_ROOT / "outputs/addverb"
         out.mkdir(parents=True, exist_ok=True)
         path = out / f"ora_turns_{time.strftime('%Y%m%d_%H%M%S')}.npz"
-        keys = ("t", "measured", "state", "chunk", "joint_rows", "targets", "pad", "ora_ms", "refused")
+        keys = ("t", "measured", "state", "chunk", "joint_rows", "targets", "pad", "ora_ms", "refused", "clamped")
         np.savez_compressed(path, **{k: np.array([t.get(k) for t in self.turns], dtype=object) for k in keys},
                             reasoning=np.array(["\n".join(t.get("reasoning", [])) for t in self.turns]))
         print(f"turn log: {path}", flush=True)
@@ -235,6 +232,7 @@ class Adapter:
         self.save_log()
         self.turns = []
         self.homed, self.engage_t = False, None
+        self.text_path = None                         # this episode's reasoning log (opened when Ora's episode starts)
         self.plan_t0 = self.plan_rows = None          # last reply: wall time of its row 0, its 14-D rows (Addverb units)
         self.ora_rows = None                          # its last two IK rows (Ora grippers): the next IK seed
 
@@ -304,11 +302,25 @@ class Adapter:
                 raise
             self.client = client
             print(f"Ora episode started: {prompt!r}", flush=True)
+            # reasoning log: outputs/reasonings/<prompt>_<mmDD_HHMM>.txt, one entry per turn, flushed as it arrives
+            name = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_-]", "", re.sub(r"\s+", "_", prompt.strip())))[:120] or "no_prompt"
+            out = ORA_ROOT / "outputs/reasonings"
+            out.mkdir(parents=True, exist_ok=True)
+            self.text_path = out / f"{name}_{time.strftime('%m%d_%H%M')}.txt"
+            self.text_t0 = time.monotonic()
+            with open(self.text_path, "a") as f:
+                f.write(f"prompt: {prompt}\n\n")
+            print(f"reasoning log: {self.text_path}", flush=True)
         t0 = time.monotonic()
         turn = await self.client.act(images, state)
         ora_ms = (time.monotonic() - t0) * 1e3
         for text in turn.reasoning:
             print(f"[Ora thinks] {text.strip()}", flush=True)
+        if turn.reasoning and self.text_path is not None:
+            with open(self.text_path, "a") as f:
+                for text in turn.reasoning:
+                    f.write(f"[turn {len(self.turns) + 1}  t={t0 - self.text_t0:.1f}s  {ora_ms:.0f} ms  "
+                            f"wall {time.time():.2f}] {text.strip()}\n\n")   # wall: to sync with run_policy_rec.py videos
         if turn.actions is None:
             raise RuntimeError("Ora closed the episode")
         chunk = np.asarray(turn.actions, np.float64).reshape(ROWS, 20)
@@ -337,6 +349,20 @@ class Adapter:
             seed = measured.copy()
             seed[[6, 13]] = ora_from_motor(measured[[6, 13]])
             previous, start = None, measured
+        # table floor: Ora (trained where the table stops the hand) asks a little below the object; hold such rows at the
+        # floor (+ margin for IK tolerance) instead of refusing. Everything else in the row stays as Ora asked.
+        # Ora's frame puts the bases at z 0.75 (ORA_ORIGINS), the checks at the true 0.76: convert the floor to Ora's frame.
+        chunk = chunk.copy()
+        clamped = 0
+        for a in range(2):
+            lowest = GRASP_FLOOR + CLAMP_MARGIN - (TRUE_BASE_Z - ORA_ORIGINS[a][2])
+            dz_min = lowest - state[10 * a + 2]
+            low = chunk[:, 10 * a + 2] < dz_min
+            chunk[low, 10 * a + 2] = dz_min
+            clamped += int(low.sum())
+        rec["clamped"] = clamped
+        if clamped:
+            print(f"  floor: {clamped} row(s) held at table + {(GRASP_FLOOR + CLAMP_MARGIN - TABLE_Z) * 100:.1f} cm", flush=True)
         joint_rows = self.x5.plan(chunk, state.astype(np.float64), seed, previous)
         rows = joint_rows.copy()
         rows[:, [6, 13]] = motor_from_ora(joint_rows[:, [6, 13]])
@@ -347,7 +373,8 @@ class Adapter:
             ramp = start + np.outer(np.arange(1, n_ramp + 1) / n_ramp, rows[0] - start)
             targets = np.vstack([ramp, stretch(rows[0], rows[1:], self.args.playback_speed)])
         rec.update(joint_rows=joint_rows, targets=targets, pad=n_pad)
-        self.x5.check(targets, start)
+        # no safety checks here (removed 2026-12-20 on request; X5.check is kept but unused): Addverb's guard limits
+        # speed / acceleration / jerk only, so the e-stop and `h` are the only stops for table or arm contact
         pad = np.stack([self._planned(t_obs + k / FPS) if playing else measured for k in range(n_pad)])
         out = np.vstack([pad, targets])
         self.plan_t0, self.plan_rows = t_obs, out

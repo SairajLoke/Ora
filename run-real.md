@@ -7,7 +7,7 @@ Start three terminals **in this order**: Ora model server, then the adapter, the
 Addverb run_policy (30 Hz loop, cameras, safety guard, homing)
    │  ws://localhost:8766   (Addverb's own protocol: state + 3 images → joint targets)
    ▼
-scripts/addverb/ora_server.py   (adapter: joints ↔ Ora's hand poses, FK/IK, safety checks)
+scripts/addverb/ora_server.py   (adapter: joints ↔ Ora's hand poses, FK/IK)
    │  ws://127.0.0.1:18371  (Ora's streaming protocol)
    ▼
 Ora TRT server (BF16, preset abc-sim)
@@ -45,22 +45,21 @@ TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL=1 scripts/export/serve_trt.sh \
 
 ```bash
 cd ~/Documents/ora-omni/Ora/envs/addverb
-pixi run python ../../scripts/addverb/ora_server.py --verbose --playback-speed 0.3 --arm left
+pixi run python ../../scripts/addverb/ora_server.py --verbose --playback-speed 0.65 --arm left
 ```
 
 - It listens on `ws://127.0.0.1:8766` and connects to Ora on the first request. Wait for its `Ora adapter on ws://127.0.0.1:8766 -> Ora at …` line.
 - Every turn it:
-  - turns the measured joints into Ora's 20-number state: hand position, rotation and gripper per arm, with the bases at (0.2525, ±0.35, 0.75) in Ora's frame and the tool center 0.15 m past joint 6;
+  - turns the measured joints into Ora's 20-number state: hand position, rotation and gripper per arm, with the bases at (0.2525, ±0.35, 0.75) in Ora's frame and the tool center 0.19 m past joint 6;
   - sends that state with the 3 camera images to Ora and prints Ora's reasoning;
-  - turns Ora's 5 hand-pose rows into joint targets with IK, stretches them in time by `--playback-speed`, pads the reply to 300 rows and checks it;
-  - checks joint limits, the step size per row, the workspace box, the table floor (grasp point 1.5 cm and wrist 4 cm above the table) and the distance between the hands.
-- If a check fails, it prints `SAFETY: …` and closes the connection. Addverb then holds the arms in place.
+  - turns Ora's 5 hand-pose rows into joint targets with IK, stretches them in time by `--playback-speed`, holds rows below the table at table + 0.9 cm, and pads the reply to 300 rows.
+- **No safety checks** (removed 2026-12-20): nothing stops the arm on table or arm contact except the e-stop and `h`. Rows Ora asks below the table are held at table + 0.9 cm.
 - At the start it replies with the home pose (`HOME_Q`) until the driven arms are within 0.05 rad of it, and only then asks Ora. This means Ora never plans while the arm is still rising.
 - Flags:
 
   | Flag | Meaning |
   |---|---|
-  | `--playback-speed` | 0.25–1.0. How fast Ora's chunk is played: 0.3 means each 5-row chunk lasts 1/0.3 times longer. It must match `--infer-every` in terminal 3 (see the table below). |
+  | `--playback-speed` | 0.25–1.0. How fast Ora's chunk is played: 0.65 means each 5-row chunk (167 ms) is played over 8 steps (0.27 s), just longer than one Ora turn (~0.23 s); above ~0.72 the arm stops and goes. It must match `--infer-every` in terminal 3 (see the table below). |
   | `--arm left\|right\|both` | Which arms Ora drives. Use the same value in terminal 3. |
   | `--verbose` | Prints each turn's reasoning and the chunk size (cm / degrees per row). |
   | `--prompt` | Fallback task text. Normally the prompt comes from terminal 3. |
@@ -73,7 +72,7 @@ pixi run python ../../scripts/addverb/ora_server.py --verbose --playback-speed 0
 ```bash
 cd ~/AddverbJEN6
 LD_LIBRARY_PATH=/home/interns/Documents/addverb-libs pixi run policy --url ws://localhost:8766 \
-  --arm left --speed-scale 0.22 --execution latest --infer-every 17 --blend-steps 0 \
+  --arm left --speed-scale 0.22 --execution latest --infer-every 8 --blend-steps 0 \
   --starve-timeout 8 --prompt "<task, e.g. pick up the red cup and put it in the bin>"
 ```
 
@@ -90,7 +89,7 @@ LD_LIBRARY_PATH=/home/interns/Documents/addverb-libs pixi run policy --url ws://
   | `--arm` | Same value as the adapter's `--arm`. Arms you don't drive are held stiff at home. |
   | `--speed-scale` | Scales Addverb's guard limits and the engage speed. Lower means slower and safer. |
   | `--execution latest` | Always follow the newest reply. |
-  | `--infer-every` | How many 30 Hz steps between requests. Set it to `round(5 / playback-speed)`: 0.25 → 20, 0.3 → 17, 0.5 → 10. Otherwise a backlog builds up or the arm waits. |
+  | `--infer-every` | How many 30 Hz steps between requests. Set it to `round(5 / playback-speed)`: 0.25 → 20, 0.3 → 17, 0.5 → 10, 0.65 → 8. Otherwise a backlog builds up or the arm waits. |
   | `--blend-steps 0` | No blending between replies. The adapter already joins them smoothly. |
   | `--starve-timeout` | Extra seconds Addverb waits for a reply before holding the arms. The first Ora turn can take about 7 s, so use 8. Don't go above about 9, because 300 rows last 10 s. |
   | `--prompt` | The task for Ora. |
@@ -106,6 +105,28 @@ LD_LIBRARY_PATH=/home/interns/Documents/addverb-libs pixi run policy --url ws://
   | `h` or `q` | Home and disable. **Use this to stop**, not Ctrl+C. |
 
 - At the end Addverb writes `runs/policy_<time>.npz`, homes the arms and disables them.
+
+### Optional: terminal 3 with a head-camera recording
+
+Same loop, same flags, plus a 30 fps recording of `camera_top`. `pixi run policy` above still works as before; use this only when you want a video.
+
+```bash
+cd ~/AddverbJEN6
+LD_LIBRARY_PATH=/home/interns/Documents/addverb-libs pixi run python \
+  ~/Documents/ora-omni/Ora/scripts/addverb/run_policy_rec.py --url ws://localhost:8766 \
+  --arm left --speed-scale 0.22 --execution latest --infer-every 8 --blend-steps 0 \
+  --starve-timeout 8 --prompt "<task>"
+```
+
+- Writes `Ora/outputs/reasonings/<prompt>_<mmDD_HHMM>.mp4` (+ `.times`), next to the adapter's reasoning `.txt`.
+- Afterwards, the video with Ora's reasoning beside the camera:
+
+  ```bash
+  cd ~/AddverbJEN6
+  pixi run python ~/Documents/ora-omni/Ora/scripts/addverb/run_policy_rec.py --make-video
+  ```
+  → `<prompt>_<mmDD_HHMM>_overlay.mp4` for the newest recording. Add a recording's `.mp4` path after `--make-video` for an older one.
+- AddverbJEN6 is only imported, not changed: the script wraps its camera class to read `camera_top`'s latest frame.
 
 ## Driving the right arm or both
 
